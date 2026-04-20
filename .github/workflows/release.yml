@@ -1,0 +1,121 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Verify package version matches tag
+        shell: bash
+        run: |
+          PKG_VER=$(node -p "require('./package.json').version")
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          if [ "$PKG_VER" != "$TAG_VER" ]; then
+            echo "::error::package.json version is $PKG_VER but tag is $GITHUB_REF_NAME (expected v$PKG_VER)"
+            exit 1
+          fi
+
+      - run: npm ci
+
+      - name: Build and package
+        run: npm run build && npx electron-builder --publish never
+
+      - name: Collect installers for artifact
+        shell: bash
+        run: |
+          mkdir -p upload
+          shopt -s nullglob
+          for f in release/*.exe release/*.dmg release/*.AppImage release/*.blockmap release/*.yml; do
+            if [ -f "$f" ]; then cp "$f" upload/; fi
+          done
+          ls -la upload/
+          test "$(find upload -type f | wc -l)" -ge 1
+
+      - name: Upload installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.os }}
+          path: upload/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.ref }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: dist-*
+          merge-multiple: true
+
+      - name: Build release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          CURRENT="${GITHUB_REF_NAME}"
+          {
+            echo "## Changes"
+            echo ""
+            mapfile -t TAGS < <(git tag -l 'v*' --sort=-version:refname)
+            PREV=""
+            for i in "${!TAGS[@]}"; do
+              if [ "${TAGS[$i]}" = "$CURRENT" ]; then
+                if [ $((i + 1)) -lt ${#TAGS[@]} ]; then
+                  PREV="${TAGS[$((i + 1))]}"
+                fi
+                break
+              fi
+            done
+
+            if [ -n "$PREV" ]; then
+              LOG=$(git log "${PREV}..${CURRENT}" --pretty=format:'- %s (%h)' || true)
+              if [ -n "$LOG" ]; then
+                echo "$LOG"
+              else
+                echo "- _No commits since ${PREV}._"
+              fi
+            else
+              LOG=$(git log --pretty=format:'- %s (%h)' --max-count=500 || true)
+              if [ -n "$LOG" ]; then
+                echo "$LOG"
+              else
+                echo "- _Initial release._"
+              fi
+            fi
+
+            echo ""
+            echo "---"
+            echo ""
+            echo "Installers for **${CURRENT}**."
+          } > release-body.md
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          body_path: release-body.md
+          files: release-assets/*
